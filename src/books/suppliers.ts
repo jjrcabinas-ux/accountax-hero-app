@@ -1,4 +1,6 @@
 // Copied from the web app (src/lib/suppliers.ts) by scripts/sync-books.mjs — edit it there, not here.
+import * as books from "@/books/store";
+
 import { Rec, queuePush, stampChanged } from "@/books/sync";
 
 export type PayeeType = "individual" | "corporation";
@@ -13,9 +15,19 @@ export type Supplier = {
   payeeType?: PayeeType;
   /** Older records have none and count as VAT-registered. */
   vatStatus?: VatStatus;
+  /** The ATC (lib/atc.ts) a new bill line from this supplier starts with, e.g. WC100 for a landlord. */
+  defaultAtc?: string;
+  /**
+   * A regular supplier: one the business bought from at least six times in
+   * the past year (RR 11-2018). A top withholding agent withholds 1% / 2% on
+   * its goods / services even without another ATC.
+   */
+  regular?: boolean;
   address: string;
   contactPerson: string;
   contactNumber: string;
+  /** Where their 2307 is emailed (Taxes › 2307). Optional; older records have none. */
+  email?: string;
   /** Amount payable — filled in as bills/expenses are recorded. */
   balance: number;
   createdAt: string;
@@ -28,7 +40,7 @@ export const newId = () => `${Date.now().toString(36)}${Math.random().toString(3
 export function loadSuppliers(): Supplier[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = books.getItem(KEY);
     return raw ? (JSON.parse(raw) as Supplier[]) : [];
   } catch {
     return [];
@@ -39,7 +51,7 @@ export function saveSuppliers(list: Supplier[]) {
   if (typeof window === "undefined") return;
   // Local first, then pushed in the background — see lib/sync.ts.
   const stamped = stampChanged("suppliers", list as unknown as Rec[]);
-  localStorage.setItem(KEY, JSON.stringify(stamped));
+  books.setItem(KEY, JSON.stringify(stamped));
   queuePush("suppliers", stamped);
 }
 

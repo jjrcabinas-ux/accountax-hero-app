@@ -2,7 +2,8 @@ import type { ReactNode } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
+import { BottomTabInset, MaxContentWidth, Radius, Spacing } from '@/constants/theme';
+import { dismissSyncNotice, syncStatus } from '@/books/sync';
 import { business, useBooksVersion } from '@/data/live';
 import { useTheme } from '@/hooks/use-theme';
 
@@ -40,9 +41,28 @@ export function Screen({ title, action, children }: { title: string; action?: Re
           </Txt>
           {action}
         </View>
+        <SyncNotice />
         {children}
       </View>
     </ScrollView>
+  );
+}
+
+/** A save the server refused, or one held back by a closed period: said once, until dismissed. */
+function SyncNotice() {
+  const t = useTheme();
+  const { pushError, lockedNotice } = syncStatus();
+  const message = pushError ?? lockedNotice;
+  if (!message) return null;
+  return (
+    <View accessibilityRole="alert" style={[styles.notice, { borderColor: t.negative, backgroundColor: t.surface }]}>
+      <Txt variant="body" style={{ flex: 1 }}>
+        {message}
+      </Txt>
+      <Txt variant="bodyStrong" style={{ color: t.negative }} onPress={dismissSyncNotice} accessibilityRole="button">
+        OK
+      </Txt>
+    </View>
   );
 }
 
@@ -67,4 +87,5 @@ const styles = StyleSheet.create({
   column: { width: '100%', maxWidth: MaxContentWidth, gap: Spacing.three },
   brandBar: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   titleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: Spacing.two },
+  notice: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three, padding: Spacing.three, borderWidth: 1, borderRadius: Radius.md },
 });

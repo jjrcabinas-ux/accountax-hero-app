@@ -1,4 +1,7 @@
 // Copied from the web app (src/lib/eis.ts) by scripts/sync-books.mjs — edit it there, not here.
+import * as books from "@/books/store";
+import { percentageTaxOn } from "@/books/tax-tables";
+
 import { Rec, isConfigured, queuePush, stampChanged } from "@/books/sync";
 
 /*
@@ -40,6 +43,63 @@ export type TaxProfile = {
   email?: string;
   /** Annual gross sales, most recent year — sets the EOPT size bracket. */
   grossSales: number;
+  /**
+   * Classified by the BIR as a top withholding agent (RR 11-2018 as amended):
+   * withholds 1% on goods and 2% on services bought from regular suppliers
+   * (WC/WI158, WC/WI160). Absent on older profiles = not one.
+   */
+  topWithholdingAgent?: boolean;
+  /**
+   * VAT-registered (files the 2550Q). A non-VAT business pays percentage tax
+   * (2551Q) and can't claim input VAT: a VAT supplier's VAT becomes part of
+   * the cost (lib/expenses.ts vatClaimable). Absent on older profiles = VAT-registered.
+   */
+  vatRegistered?: boolean;
+  /**
+   * Percentage tax rate for a non-VAT business (NIRC §116), as a fraction.
+   * 3% by law; 1% applied from July 2020 to June 2023 (CREATE). Absent = 3%.
+   */
+  percentageTaxRate?: number;
+  /** Chosen in the welcome setup (lib/coa-templates.ts): services, trading, food or construction. */
+  businessType?: "services" | "trading" | "food" | "construction";
+  /** PRD SET-01 (T43). Who the taxpayer is: a sole proprietor files the 1701Q, the rest the 1702Q. Absent = corporation. */
+  taxpayerType?: TaxpayerType;
+  tradeName?: string;
+  lineOfBusiness?: string;
+  booksType?: "manual" | "loose-leaf" | "computerized";
+  /** Withholds expanded withholding tax from suppliers (files the 0619-E and 1601-EQ). Absent = yes. */
+  withholdingAgent?: boolean;
+  /** Income tax regime: a sole proprietor's graduated rates or 8% on gross sales (non-VAT only); "regular" for the rest. */
+  incomeTaxRegime?: "graduated" | "eight" | "regular";
+};
+
+export type TaxpayerType = "sole" | "partnership" | "corporation" | "opc";
+export const TAXPAYER_LABEL: Record<TaxpayerType, string> = { sole: "Sole proprietor (individual)", partnership: "Partnership", corporation: "Corporation", opc: "One Person Corporation" };
+
+/** A sole proprietor (an individual taxpayer). */
+export const isIndividual = (p: Pick<TaxProfile, "taxpayerType"> = loadProfile()) => p.taxpayerType === "sole";
+/** The regime in force: 8% only for a non-VAT sole proprietor, graduated by default for one; regular for everyone else. */
+export function incomeTaxRegime(p: Pick<TaxProfile, "taxpayerType" | "incomeTaxRegime" | "vatRegistered"> = loadProfile()): "graduated" | "eight" | "regular" {
+  if (p.taxpayerType !== "sole") return "regular";
+  return p.incomeTaxRegime === "eight" && p.vatRegistered === false ? "eight" : "graduated";
+}
+/** Files the 0619-E and 1601-EQ: a withholding agent (older profiles: yes) or a top withholding agent. */
+export const withholds = (p: Pick<TaxProfile, "withholdingAgent" | "topWithholdingAgent"> = loadProfile()) => p.withholdingAgent !== false || !!p.topWithholdingAgent;
+
+/** False only when the profile says the business is not VAT-registered. */
+export const isVatRegistered = (p: Pick<TaxProfile, "vatRegistered"> = loadProfile()) => p.vatRegistered !== false;
+
+/** The percentage tax rate to apply — the profile's, else the 3% of NIRC §116. */
+export const PERCENTAGE_TAX_RATE = 0.03;
+/**
+ * The percentage tax rate: the profile's own when it was set to something
+ * other than the standard 3%, else the tax table's rate in force on `date`
+ * (1% from July 2020 to June 2023, T61).
+ */
+export const percentageTaxRate = (p: Pick<TaxProfile, "percentageTaxRate"> = loadProfile(), date?: string) => {
+  const r = p.percentageTaxRate;
+  if (typeof r === "number" && r >= 0 && r < 1 && Math.abs(r - PERCENTAGE_TAX_RATE) > 1e-9) return r;
+  return date ? percentageTaxOn(date) : PERCENTAGE_TAX_RATE;
 };
 
 /** Used until the owner sets their own in Settings. */
@@ -68,7 +128,7 @@ export const PROFILE_ID = "tax-profile";
 
 function readMeta(): Rec[] {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) || "[]");
+    const v = JSON.parse(books.getItem(KEY) || "[]");
     return Array.isArray(v) ? (v as Rec[]) : [];
   } catch {
     return [];
@@ -78,14 +138,14 @@ function readMeta(): Rec[] {
 export function loadProfile(): TaxProfile {
   if (typeof window === "undefined") return BLANK_PROFILE;
   try {
-    const legacy = localStorage.getItem(LEGACY_KEY);
+    const legacy = books.getItem(LEGACY_KEY);
     if (legacy) {
       const p = { ...BLANK_PROFILE, ...(JSON.parse(legacy) as Partial<TaxProfile>) };
       // Migrate off the render path: saveProfile touches sync state, which
       // must not run while React is rendering a component that called us.
       setTimeout(() => {
         saveProfile(p);
-        localStorage.removeItem(LEGACY_KEY);
+        books.removeItem(LEGACY_KEY);
       }, 0);
       return p;
     }
@@ -100,9 +160,12 @@ export function saveProfile(p: TaxProfile) {
   if (typeof window === "undefined") return;
   const others = readMeta().filter((r) => r?.id !== PROFILE_ID);
   const stamped = stampChanged("meta", [...others, { ...p, id: PROFILE_ID }] as Rec[]);
-  localStorage.setItem(KEY, JSON.stringify(stamped));
+  books.setItem(KEY, JSON.stringify(stamped));
   queuePush("meta", stamped);
+  window.dispatchEvent(new Event(PROFILE_SAVED));
 }
+/** Fired after the profile is saved on this device — the menu re-reads VAT status on it. */
+export const PROFILE_SAVED = "ath:profile-saved";
 
 /** The name that heads printed statements — the owner's, once they set one. */
 /** Printed where a company has no name yet — neutral, so no customer's books ever carry someone else's name. */

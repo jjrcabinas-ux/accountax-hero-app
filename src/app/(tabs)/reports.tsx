@@ -15,14 +15,15 @@ const REPORTS = [
   { id: 'ar', title: 'AR aging', sub: 'Unpaid invoices by days past due', ios: 'clock', md: 'schedule', owner: false },
 ] as const;
 
-const ROLE_LABEL = { owner: 'Owner', ar: 'Accounts receivable', ap: 'Accounts payable' } as const;
+const ROLE_LABEL = { owner: 'Owner', ar: 'Accounts receivable', ap: 'Accounts payable', accountant: 'Accountant', viewer: 'Viewer' } as const;
 
 export default function ReportsScreen() {
   const t = useTheme();
   const router = useRouter();
   const session = useSession();
   const role = currentRole();
-  const shown = REPORTS.filter((r) => (r.owner ? role === 'owner' : canRead('invoices')));
+  // Statements need the whole ledger: the owner, the accountant and the viewer read it; AR and AP don't.
+  const shown = REPORTS.filter((r) => (r.owner ? canRead('journal') : canRead('invoices')));
 
   return (
     <Screen title="Reports">

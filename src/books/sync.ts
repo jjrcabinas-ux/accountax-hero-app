@@ -2,8 +2,8 @@
  * The phone's stand-in for the web app's src/lib/sync.ts.
  *
  * The accounting modules copied from the web (ledger, invoices, expenses…)
- * read and write `localStorage` synchronously and call stampChanged/queuePush
- * on save. Here `localStorage` is an in-memory map filled by live Firestore
+ * read and write the book store synchronously and call stampChanged/queuePush
+ * on save. Here the store (./store.ts) is an in-memory map filled by live Firestore
  * listeners on firms/{firm}/{store}, and queuePush writes changed records
  * straight back. Same documents, same ids, same updatedAt stamps as the web,
  * so both apps read and write one set of books.
@@ -16,68 +16,42 @@
  */
 import { collection, doc, onSnapshot, setDoc, type Unsubscribe } from 'firebase/firestore';
 
-import { db } from '@/lib/firebase';
+import { auth, db } from '@/lib/firebase';
 
-export const SYNCED = ['invoices', 'expenses', 'purchaseOrders', 'customers', 'suppliers', 'products', 'journal', 'assets', 'coa', 'pos', 'tax', 'meta'] as const;
-export type SyncedKey = (typeof SYNCED)[number];
+import { guardLocked } from './period-lock';
+import * as books from './store';
+import { SYNCED, type SyncedKey } from './sync-keys';
+
+export { SYNCED, type SyncedKey };
 export type Rec = { id: string; updatedAt?: number; [k: string]: unknown };
-export type Role = 'owner' | 'ar' | 'ap';
+export type Role = 'owner' | 'ar' | 'ap' | 'accountant' | 'viewer';
 
 export const isConfigured = () => true;
 
-/* ---- the in-memory localStorage ---- */
+export const subscribeBooks = books.subscribeStore;
+export const booksVersion = books.booksRevision;
+const bump = books.touch;
 
-const mem = new Map<string, string>();
-let version = 0;
-const listeners = new Set<() => void>();
-const bump = () => {
-  version++;
-  listeners.forEach((l) => l());
-};
+/* ---- which books, and what this person may touch (mirrors the web's MEMBER_STORES and firestore.rules) ---- */
 
-const storage = {
-  getItem: (k: string) => (mem.has(k) ? mem.get(k)! : null),
-  setItem: (k: string, v: string) => {
-    mem.set(k, String(v));
-    bump();
-  },
-  removeItem: (k: string) => {
-    mem.delete(k);
-    bump();
-  },
-  clear: () => {
-    mem.clear();
-    bump();
-  },
-  key: (i: number) => [...mem.keys()][i] ?? null,
-  get length() {
-    return mem.size;
-  },
-};
-try {
-  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
-} catch {
-  (globalThis as unknown as { localStorage: typeof storage }).localStorage = storage;
-}
-
-export const subscribeBooks = (l: () => void) => {
-  listeners.add(l);
-  return () => listeners.delete(l);
-};
-export const booksVersion = () => version;
-
-/* ---- which books, and what this person may touch (mirrors the web's MEMBER_STORES and the rules) ---- */
-
+const ALL_BOOKS: readonly SyncedKey[] = ['invoices', 'expenses', 'customers', 'suppliers', 'journal', 'assets', 'coa', 'pos', 'tax', 'meta'];
 const READ: Record<Role, readonly SyncedKey[]> = {
-  owner: ['invoices', 'expenses', 'customers', 'suppliers', 'journal', 'assets', 'coa', 'pos', 'meta'],
+  owner: ALL_BOOKS,
+  accountant: ALL_BOOKS,
+  viewer: ALL_BOOKS,
   ar: ['invoices', 'customers', 'coa', 'meta'],
   ap: ['expenses', 'suppliers', 'coa', 'meta'],
 };
+// The phone never saves tax returns, so no role writes "tax" from here.
 const WRITE: Record<Role, readonly SyncedKey[]> = {
-  owner: READ.owner,
+  owner: ALL_BOOKS.filter((k) => k !== 'tax'),
+  accountant: ALL_BOOKS.filter((k) => k !== 'tax'),
+  viewer: [],
   ar: ['invoices', 'customers', 'meta'],
   ap: ['expenses', 'suppliers'],
 };
+/** Roles the phone knows; anything else from an older or newer server opens read-only. */
+const asRole = (r: string): Role => (r in READ ? (r as Role) : 'viewer');
 
 let firm: string | null = null;
 let role: Role = 'owner';
@@ -87,11 +61,15 @@ const failed = new Map<SyncedKey, string>();
 /** What the server holds, per store: id → updatedAt. A save pushes only records that differ. */
 const shadow = new Map<SyncedKey, Map<string, number>>();
 let pushError: string | null = null;
+let lockedNotice: string | null = null;
 
 export const canRead = (k: SyncedKey) => READ[role].includes(k);
 export const canWrite = (k: SyncedKey) => WRITE[role].includes(k);
 export const currentRole = () => role;
 export const activeFirmId = () => firm;
+/** The web's names for the same two facts (the copied review module asks for them). */
+export const firmRole = () => role;
+export const userEmail = () => auth.currentUser?.email ?? null;
 
 export function syncStatus() {
   const wanted = READ[role];
@@ -99,25 +77,32 @@ export function syncStatus() {
     ready: firm !== null && wanted.every((k) => loaded.has(k)),
     errors: [...failed.entries()],
     pushError,
+    lockedNotice,
   };
 }
 
+/** The person has seen the save warning. */
+export function dismissSyncNotice() {
+  pushError = null;
+  lockedNotice = null;
+  bump();
+}
+
 /** Open a set of books: listen to every store this role can read. */
-export function attachBooks(firmId: string, r: Role) {
+export function attachBooks(firmId: string, r: Role | string) {
   detachBooks();
   firm = firmId;
-  role = r;
-  for (const k of READ[r]) {
+  role = asRole(r);
+  for (const k of READ[role]) {
     unsubs.push(
       onSnapshot(
         collection(db, 'firms', firmId, k),
         (snap) => {
           const recs = snap.docs.map((d) => ({ ...(d.data() as Rec), id: d.id }));
-          mem.set(`ath:${k}`, JSON.stringify(recs));
           shadow.set(k, new Map(recs.map((x) => [x.id, Number(x.updatedAt) || 0])));
           loaded.add(k);
           failed.delete(k);
-          bump();
+          books.setItem(`ath:${k}`, JSON.stringify(recs));
         },
         (err) => {
           failed.set(k, err.message);
@@ -139,8 +124,8 @@ export function detachBooks() {
   failed.clear();
   shadow.clear();
   pushError = null;
-  mem.clear();
-  bump();
+  lockedNotice = null;
+  books.clearBooks();
 }
 
 /* ---- the two calls the copied modules make on save ---- */
@@ -153,16 +138,27 @@ const withoutStamp = (r: Rec) => {
 
 function readLocal(k: SyncedKey): Rec[] {
   try {
-    const v = JSON.parse(mem.get(`ath:${k}`) || '[]');
+    const v = JSON.parse(books.getItem(`ath:${k}`) || '[]');
     return Array.isArray(v) ? (v as Rec[]) : [];
   } catch {
     return [];
   }
 }
 
-/** Stamp only records that changed against the cache (same rule as the web). */
+/**
+ * Stamp only records that changed against the cache (same rule as the web).
+ * Like the web: a store this role may only read keeps the server's copy, and
+ * nothing dated in a locked period changes (the rules would refuse it).
+ */
 export function stampChanged<T extends Rec>(k: SyncedKey, list: T[]): T[] {
+  if (!canWrite(k)) return readLocal(k) as T[];
   const prev = new Map(readLocal(k).map((r) => [r.id, r]));
+  const guarded = guardLocked(k, list, prev);
+  if (guarded.undone) {
+    list = guarded.list;
+    lockedNotice = 'That date is in a closed period, so the change was not saved. Ask the owner or accountant to reopen it.';
+    bump();
+  }
   const t = Date.now();
   return list.map((r) => {
     const old = prev.get(r.id);
@@ -179,8 +175,11 @@ export function queuePush(k: SyncedKey, recs: Rec[]) {
   const target = firm;
   for (const r of changed) {
     sh.set(r.id, Number(r.updatedAt) || 0);
-    setDoc(doc(db, 'firms', target, k, r.id), r).catch((e: Error) => {
-      pushError = e.message;
+    setDoc(doc(db, 'firms', target, k, r.id), r).catch((e: Error & { code?: string }) => {
+      // The local copy goes back to the server's on the next snapshot; say so instead of failing quietly.
+      pushError = /permission/i.test(`${e.code} ${e.message}`)
+        ? "A change wasn't saved: these books don't allow it from this account (the period may be closed, or it needs review on the web)."
+        : `A change wasn't saved: ${e.message}`;
       bump();
     });
   }

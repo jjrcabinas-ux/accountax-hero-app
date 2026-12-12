@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { invoiceBalance, isOverdue, statusOf } from '@/books/invoices';
+import { isPosted } from '@/books/record-state';
 import { canRead, canWrite } from '@/books/sync';
 import { Icon } from '@/components/icon';
 import { Screen } from '@/components/screen';
@@ -30,7 +31,7 @@ export default function InvoicesScreen() {
 
   const { all, unpaid, overdue } = useMemo(() => {
     const list = liveInvoices();
-    const open = list.filter((i) => invoiceBalance(i) > 0.005);
+    const open = list.filter((i) => isPosted(i) && invoiceBalance(i) > 0.005);
     return {
       all: list,
       unpaid: open.reduce((s, i) => s + invoiceBalance(i), 0),

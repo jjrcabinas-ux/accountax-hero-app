@@ -13,7 +13,7 @@ import { Sheet } from '@/components/screen';
 import { Txt } from '@/components/txt';
 import { AmountLine, Button, Card, Chips, Field } from '@/components/ui';
 import { Radius, Spacing } from '@/constants/theme';
-import { cashAccounts, expenseAccounts, liveExpenses } from '@/data/live';
+import { cashAccounts, closedPeriodMessage, expenseAccounts, liveExpenses } from '@/data/live';
 import { useTheme } from '@/hooks/use-theme';
 import { peso, todayIso } from '@/utils/money';
 
@@ -81,6 +81,11 @@ export default function NewExpenseScreen() {
 
   function save() {
     if (!valid || !account) return;
+    const closed = closedPeriodMessage(date);
+    if (closed) {
+      Alert.alert('Closed period', closed);
+      return;
+    }
     let sup: Supplier | undefined = supplier;
     if (supplierId === NEW_SUPPLIER) {
       const name = newSupplier.trim();

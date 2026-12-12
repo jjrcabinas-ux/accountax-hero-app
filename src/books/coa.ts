@@ -1,4 +1,6 @@
 // Copied from the web app (src/lib/coa.ts) by scripts/sync-books.mjs — edit it there, not here.
+import * as books from "@/books/store";
+
 import { Rec, queuePush, stampChanged } from "@/books/sync";
 import { ensureLineItems, lineItemOf, sectionOf } from "@/books/lineItems";
 
@@ -99,7 +101,7 @@ const DEFAULTS: Omit<Account, "id" | "createdAt">[] = [
 export function loadAccounts(): Account[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = books.getItem(KEY);
     if (raw) {
       /*
        * Records from before line items existed get one here, silently. Not
@@ -110,7 +112,7 @@ export function loadAccounts(): Account[] {
        * every device reaches the same result on its own.
        */
       const { list, changed } = ensureLineItems(JSON.parse(raw) as Account[]);
-      if (changed) localStorage.setItem(KEY, JSON.stringify(list));
+      if (changed) books.setItem(KEY, JSON.stringify(list));
       return list;
     }
   } catch {
@@ -135,7 +137,7 @@ export function loadAccounts(): Account[] {
       updatedAt: 0,
     })) as Account[]
   ).list;
-  localStorage.setItem(KEY, JSON.stringify(seeded));
+  books.setItem(KEY, JSON.stringify(seeded));
   return seeded;
 }
 
@@ -143,7 +145,7 @@ export function saveAccounts(list: Account[]) {
   if (typeof window === "undefined") return;
   // Local first, then pushed in the background — see lib/sync.ts.
   const stamped = stampChanged("coa", list as unknown as Rec[]);
-  localStorage.setItem(KEY, JSON.stringify(stamped));
+  books.setItem(KEY, JSON.stringify(stamped));
   queuePush("coa", stamped);
 }
 

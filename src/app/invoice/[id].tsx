@@ -9,7 +9,7 @@ import { Sheet } from '@/components/screen';
 import { Txt } from '@/components/txt';
 import { AmountLine, Button, Card, Chips, Pill } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { cashAccounts, invoiceStatus, useBooksVersion } from '@/data/live';
+import { cashAccounts, closedPeriodMessage, invoiceStatus, useBooksVersion } from '@/data/live';
 import { useTheme } from '@/hooks/use-theme';
 import { shareInvoicePdf } from '@/utils/invoice-pdf';
 import { longDate, peso, todayIso } from '@/utils/money';
@@ -50,6 +50,11 @@ export default function InvoiceDetailScreen() {
   function recordPayment(i: Invoice) {
     const acct = cash.find((c) => c.id === cashId);
     if (!acct) return;
+    const closed = closedPeriodMessage(todayIso());
+    if (closed) {
+      Alert.alert('Closed period', closed);
+      return;
+    }
     const payments = [
       ...(i.payments ?? []),
       { id: newId(), date: todayIso(), amount: invoiceBalance(i), taxWithheld: 0, accountId: acct.id, accountName: acct.name, method: 'Cash', reference: '' },

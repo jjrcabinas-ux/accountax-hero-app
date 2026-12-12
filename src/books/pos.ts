@@ -1,4 +1,6 @@
 // Copied from the web app (src/lib/pos.ts) by scripts/sync-books.mjs — edit it there, not here.
+import * as books from "@/books/store";
+
 import { Rec, queuePush, stampChanged } from "@/books/sync";
 import { round2 } from "@/books/invoices";
 import { Account, loadAccounts, newId as newAccountId, upsertAccount } from "@/books/coa";
@@ -76,7 +78,7 @@ export const newId = () => `${Date.now().toString(36)}${Math.random().toString(3
 export function loadPosSales(): PosSale[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = books.getItem(KEY);
     return raw ? (JSON.parse(raw) as PosSale[]) : [];
   } catch {
     return [];
@@ -86,7 +88,7 @@ export function loadPosSales(): PosSale[] {
 export function savePosSales(list: PosSale[]) {
   if (typeof window === "undefined") return;
   const stamped = stampChanged("pos", list as unknown as Rec[]);
-  localStorage.setItem(KEY, JSON.stringify(stamped));
+  books.setItem(KEY, JSON.stringify(stamped));
   queuePush("pos", stamped);
 }
 

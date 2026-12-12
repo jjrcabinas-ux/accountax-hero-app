@@ -1,13 +1,17 @@
 // Copied from the web app (src/lib/ledger.ts) by scripts/sync-books.mjs — edit it there, not here.
 import { loadAccounts, normalBalanceFor } from "@/books/coa";
-import { loadEntries } from "@/books/journal";
-import { invoiceTotals, loadLiveInvoices } from "@/books/invoices";
-import { ewtAmount, expenseTotals, lineAmounts as expenseLineAmounts, loadExpenses } from "@/books/expenses";
+import { JournalEntry, loadPostedEntries } from "@/books/journal";
+import { Invoice, invoicePayments, invoiceTotals, lineAmounts as invoiceLineAmounts, loadLiveInvoices, loadPostedCredits } from "@/books/invoices";
+import { isPosted } from "@/books/record-state";
+import { Expense, ewtAmount, expenseTotals, lineAmounts as expenseLineAmounts, loadPostedExpenses, loadPostedReturns, vatClaimable } from "@/books/expenses";
+import { isVatRegistered } from "@/books/eis";
 import { depSchedule, loadAssets } from "@/books/assets";
+import { loadPrepaids, prepaidSchedule } from "@/books/prepaids";
 import { SALES_CONTRA, TENDER_LABEL, loadPosSales } from "@/books/pos";
+import { TaxPayment, loadTaxPayments, periodLabel } from "@/books/tax-payments";
+import { activeCarryForward } from "@/books/carry-forward";
 
-export const peso = (n: number) =>
-  "₱" + (Number(n) || 0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export { peso } from "@/books/money";
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 /** A single debit or credit to an account, from any source. */
@@ -18,7 +22,7 @@ export type Posting = {
   accountName: string;
   debit: number;
   credit: number;
-  sourceType: "journal" | "invoice" | "receipt" | "payment" | "bill" | "bill-payment" | "depreciation" | "pos";
+  sourceType: "journal" | "invoice" | "receipt" | "payment" | "credit" | "bill" | "bill-payment" | "tax-payment" | "depreciation" | "amortization" | "pos" | "opening";
   source: string; // JE-0001 / INV-0001 / BILL-0001 / FA-0001 / POS-0001
   memo: string;
 };
@@ -35,6 +39,9 @@ const STD = {
   whtPayable: { code: "2200", name: "Withholding Tax Payable" },
   depExpense: { code: "5500", name: "Depreciation Expense" },
   accumDep: { code: "1710", name: "Accumulated Depreciation" },
+  ptPayable: { code: "2150", name: "Percentage Tax Payable" },
+  vatWithheld: { code: "1510", name: "Creditable VAT Withheld" },
+  prepaid: { code: "1600", name: "Prepaid Expenses" },
 } as const;
 
 /**
@@ -53,6 +60,9 @@ const NAME_HINTS: Partial<Record<keyof typeof STD, RegExp>> = {
   whtPayable: /withholding.*expanded|expanded.*withholding/i,
   depExpense: /depreciation expense/i,
   accumDep: /accumulated depreciation/i,
+  ptPayable: /percentage tax payable/i,
+  vatWithheld: /creditable vat withheld/i,
+  prepaid: /prepaid/i,
 };
 
 type Ref = { accountId: string; accountCode: string; accountName: string };
@@ -102,86 +112,218 @@ function resolver() {
  * (accrual) and collections. Invoices and payments are never written into the
  * journal — their ledger impact is derived here so the source data stays clean.
  */
-export function allPostings(): Posting[] {
-  const { std, cashByName, byIdOr, named, live } = resolver();
+type Resolver = ReturnType<typeof resolver>;
+
+/** A manual journal entry's lines as postings. */
+function entryPostings(e: JournalEntry, { live }: Resolver): Posting[] {
+  return e.lines.map((l) => ({
+    date: e.date,
+    ...live(l.accountId, l.accountCode, l.accountName),
+    debit: Number(l.debit) || 0,
+    credit: Number(l.credit) || 0,
+    sourceType: "journal" as const,
+    source: e.number,
+    memo: e.memo || l.description || "",
+  }));
+}
+
+/**
+ * A credit memo (PRD AR-06): the sale undone by the amount credited. DR Sales
+ * Returns and Allowances (net of VAT), DR Output VAT, CR Accounts Receivable.
+ * The contra-revenue account is created when the first memo is saved; until
+ * it exists the debit falls on Sales itself.
+ */
+function creditPostings(cm: Invoice, { std, named }: Resolver): Posting[] {
+  let net = 0;
+  let vat = 0;
+  for (const l of cm.lines) {
+    const a = invoiceLineAmounts(l, cm.amountsAre);
+    net += a.net;
+    vat += a.vat;
+  }
+  net = r2(net);
+  vat = r2(vat);
+  const total = r2(net + vat);
+  if (total <= 0) return [];
+  const who = cm.customerName || "Walk-in";
+  const ref = cm.appliesToNumber ? ` (${cm.appliesToNumber})` : "";
+  const out: Posting[] = [{ date: cm.invoiceDate, ...named(SALES_CONTRA.returns, "sales"), debit: net, credit: 0, sourceType: "credit", source: cm.number, memo: `Credit memo — ${who}${ref}` }];
+  if (vat > 0) out.push({ date: cm.invoiceDate, ...std("outputVat"), debit: vat, credit: 0, sourceType: "credit", source: cm.number, memo: `Output VAT reversed — ${who}${ref}` });
+  out.push({ date: cm.invoiceDate, ...std("ar"), debit: 0, credit: total, sourceType: "credit", source: cm.number, memo: `Credit memo — ${who}${ref}` });
+  return out;
+}
+
+/** The payable a return's payment settles (lib/tax-payments.ts). */
+const TAX_PAYABLE: Record<TaxPayment["form"], keyof typeof STD> = { "0619-E": "whtPayable", "1601-EQ": "whtPayable", "2550Q": "outputVat", "2551Q": "ptPayable" };
+
+/** A BIR tax payment: DR the payable it settles, CR the account it was paid from (Cash Disbursements Journal). */
+function taxPaymentPostings(p: TaxPayment, { std, cashByName }: Resolver): Posting[] {
+  const amt = r2(Number(p.amount) || 0);
+  if (amt <= 0) return [];
+  const what = `BIR ${p.form} — ${periodLabel(p)}`;
+  return [
+    { date: p.date, ...std(TAX_PAYABLE[p.form]), debit: amt, credit: 0, sourceType: "tax-payment", source: p.reference ? `${p.form} ${p.reference}` : p.form, memo: what },
+    { date: p.date, ...cashByName(p.accountName), debit: 0, credit: amt, sourceType: "tax-payment", source: p.reference ? `${p.form} ${p.reference}` : p.form, memo: what },
+  ];
+}
+
+/** An invoice (or sales receipt) and its collections as postings. */
+function invoicePostings(inv: Invoice, { std, cashByName }: Resolver): Posting[] {
   const out: Posting[] = [];
-
-  for (const e of loadEntries()) {
-    for (const l of e.lines) {
-      out.push({
-        date: e.date,
-        ...live(l.accountId, l.accountCode, l.accountName),
-        debit: Number(l.debit) || 0,
-        credit: Number(l.credit) || 0,
-        sourceType: "journal",
-        source: e.number,
-        memo: e.memo || l.description || "",
-      });
-    }
+  const t = invoiceTotals(inv);
+  // A sales receipt is a cash sale: DR the deposit account, CR Sales, CR Output VAT — no receivable in between.
+  if (inv.kind === "receipt") {
+    if (t.total <= 0) return out;
+    const p = (inv.payments ?? [])[0];
+    const who = inv.customerName || "Walk-in";
+    out.push({ date: inv.invoiceDate, ...cashByName(p?.accountName ?? ""), debit: r2(t.total), credit: 0, sourceType: "receipt", source: inv.number, memo: `Sales receipt — ${who}` });
+    out.push({ date: inv.invoiceDate, ...std("sales"), debit: 0, credit: r2(t.subtotal), sourceType: "receipt", source: inv.number, memo: `Sales — ${who}` });
+    if (t.vat > 0) out.push({ date: inv.invoiceDate, ...std("outputVat"), debit: 0, credit: r2(t.vat), sourceType: "receipt", source: inv.number, memo: `Output VAT — ${who}` });
+    return out;
   }
-
-  for (const inv of loadLiveInvoices()) {
-    const t = invoiceTotals(inv);
-    // A sales receipt is a cash sale: DR the deposit account, CR Sales, CR Output VAT — no receivable in between.
-    if (inv.kind === "receipt") {
-      if (t.total <= 0) continue;
-      const p = (inv.payments ?? [])[0];
-      const who = inv.customerName || "Walk-in";
-      out.push({ date: inv.invoiceDate, ...cashByName(p?.accountName ?? ""), debit: r2(t.total), credit: 0, sourceType: "receipt", source: inv.number, memo: `Sales receipt — ${who}` });
-      out.push({ date: inv.invoiceDate, ...std("sales"), debit: 0, credit: r2(t.subtotal), sourceType: "receipt", source: inv.number, memo: `Sales — ${who}` });
-      if (t.vat > 0) out.push({ date: inv.invoiceDate, ...std("outputVat"), debit: 0, credit: r2(t.vat), sourceType: "receipt", source: inv.number, memo: `Output VAT — ${who}` });
-      continue;
-    }
-    // Sale recognised when invoiced (accrual): DR AR, CR Sales, CR Output VAT.
-    if (t.total > 0) {
-      out.push({ date: inv.invoiceDate, ...std("ar"), debit: r2(t.total), credit: 0, sourceType: "invoice", source: inv.number, memo: `Invoice — ${inv.customerName}` });
-      out.push({ date: inv.invoiceDate, ...std("sales"), debit: 0, credit: r2(t.subtotal), sourceType: "invoice", source: inv.number, memo: `Sales — ${inv.customerName}` });
-      if (t.vat > 0)
-        out.push({ date: inv.invoiceDate, ...std("outputVat"), debit: 0, credit: r2(t.vat), sourceType: "invoice", source: inv.number, memo: `Output VAT — ${inv.customerName}` });
-    }
-    // Collection: DR Cash, DR CWT (tax credit), CR AR for the applied amount.
-    for (const p of inv.payments ?? []) {
-      const cash = Number(p.amount) || 0;
-      const cwt = Number(p.taxWithheld) || 0;
-      const applied = r2(cash + cwt);
-      if (applied <= 0) continue;
-      if (cash > 0) out.push({ date: p.date, ...cashByName(p.accountName), debit: cash, credit: 0, sourceType: "payment", source: inv.number, memo: `Collection — ${inv.customerName}` });
-      if (cwt > 0) out.push({ date: p.date, ...std("cwt"), debit: cwt, credit: 0, sourceType: "payment", source: inv.number, memo: `CWT (BIR 2307) — ${inv.customerName}` });
-      out.push({ date: p.date, ...std("ar"), debit: 0, credit: applied, sourceType: "payment", source: inv.number, memo: `Collection — ${inv.customerName}` });
-    }
+  // Sale recognised when invoiced (accrual): DR AR, CR Sales, CR Output VAT.
+  // An open item brought in with the opening balances (T42) is already in the opening entry's AR: only its collections post.
+  if (t.total > 0 && !inv.opening) {
+    out.push({ date: inv.invoiceDate, ...std("ar"), debit: r2(t.total), credit: 0, sourceType: "invoice", source: inv.number, memo: `Invoice — ${inv.customerName}` });
+    out.push({ date: inv.invoiceDate, ...std("sales"), debit: 0, credit: r2(t.subtotal), sourceType: "invoice", source: inv.number, memo: `Sales — ${inv.customerName}` });
+    if (t.vat > 0)
+      out.push({ date: inv.invoiceDate, ...std("outputVat"), debit: 0, credit: r2(t.vat), sourceType: "invoice", source: inv.number, memo: `Output VAT — ${inv.customerName}` });
   }
-
-  for (const exp of loadExpenses()) {
-    const t = expenseTotals(exp);
-    // Bill recognised when recorded (accrual): DR expense accounts, DR Input VAT, CR Accounts Payable.
-    if (t.total > 0) {
-      for (const l of exp.lines) {
-        const net = expenseLineAmounts(l, exp.amountsAre).net;
-        if (net > 0)
-          out.push({
-            date: exp.date,
-            ...live(l.accountId, l.accountCode, l.accountName),
-            debit: r2(net),
-            credit: 0,
-            sourceType: "bill",
-            source: exp.number,
-            memo: `Expense — ${exp.supplierName}`,
-          });
-      }
-      if (t.vat > 0) out.push({ date: exp.date, ...std("inputVat"), debit: r2(t.vat), credit: 0, sourceType: "bill", source: exp.number, memo: `Input VAT — ${exp.supplierName}` });
-      // EWT accrued now (a liability); the supplier payable is the gross less EWT.
-      const ewt = ewtAmount(exp);
-      if (ewt > 0) out.push({ date: exp.date, ...std("whtPayable"), debit: 0, credit: r2(ewt), sourceType: "bill", source: exp.number, memo: `EWT (BIR 2307) — ${exp.supplierName}` });
-      out.push({ date: exp.date, ...std("ap"), debit: 0, credit: r2(t.total - ewt), sourceType: "bill", source: exp.number, memo: `Bill — ${exp.supplierName}` });
-    }
-    // Bill payment: DR Accounts Payable, CR Cash/bank (cash only — EWT already accrued).
-    for (const p of exp.payments ?? []) {
-      const cash = Number(p.amount) || 0;
-      if (cash <= 0) continue;
-      out.push({ date: p.date, ...std("ap"), debit: cash, credit: 0, sourceType: "bill-payment", source: exp.number, memo: `Payment — ${exp.supplierName}` });
-      out.push({ date: p.date, ...cashByName(p.accountName), debit: 0, credit: cash, sourceType: "bill-payment", source: exp.number, memo: `Payment — ${exp.supplierName}` });
-    }
+  // Collection: DR Cash, DR CWT (tax credit), CR AR for the applied amount.
+  for (const p of invoicePayments(inv)) {
+    const cash = Number(p.amount) || 0;
+    const cwt = Number(p.taxWithheld) || 0;
+    const vwh = Number(p.vatWithheld) || 0;
+    const applied = r2(cash + cwt + vwh);
+    if (applied <= 0) continue;
+    if (cash > 0) out.push({ date: p.date, ...cashByName(p.accountName), debit: cash, credit: 0, sourceType: "payment", source: inv.number, memo: `Collection — ${inv.customerName}` });
+    if (cwt > 0) out.push({ date: p.date, ...std("cwt"), debit: cwt, credit: 0, sourceType: "payment", source: inv.number, memo: `CWT (BIR 2307) — ${inv.customerName}` });
+    if (vwh > 0) out.push({ date: p.date, ...std("vatWithheld"), debit: vwh, credit: 0, sourceType: "payment", source: inv.number, memo: `VAT withheld by government — ${inv.customerName}` });
+    out.push({ date: p.date, ...std("ar"), debit: 0, credit: applied, sourceType: "payment", source: inv.number, memo: `Collection — ${inv.customerName}` });
   }
+  return out;
+}
+
+/** A bill and its payments as postings. */
+function expensePostings(exp: Expense, { std, cashByName, live }: Resolver): Posting[] {
+  const out: Posting[] = [];
+  const t = expenseTotals(exp);
+  // Bill recognised when recorded (accrual): DR expense accounts, DR Input VAT, CR Accounts Payable.
+  // An open bill brought in with the opening balances (T42) is already in the opening entry's AP: only its payments post.
+  if (t.total > 0 && !exp.opening) {
+    const reg = isVatRegistered();
+    for (const l of exp.lines) {
+      const a = expenseLineAmounts(l, exp.amountsAre);
+      // VAT the business can't claim (it isn't VAT-registered) is part of the cost.
+      const net = vatClaimable(l, reg) ? a.net : r2(a.net + a.vat);
+      if (net > 0)
+        out.push({
+          date: exp.date,
+          ...live(l.accountId, l.accountCode, l.accountName),
+          debit: r2(net),
+          credit: 0,
+          sourceType: "bill",
+          source: exp.number,
+          memo: `Expense — ${exp.supplierName}`,
+        });
+    }
+    if (t.inputVat > 0) out.push({ date: exp.date, ...std("inputVat"), debit: r2(t.inputVat), credit: 0, sourceType: "bill", source: exp.number, memo: `Input VAT — ${exp.supplierName}` });
+    // EWT accrued now (a liability); the supplier payable is the gross less EWT.
+    const ewt = ewtAmount(exp);
+    if (ewt > 0) out.push({ date: exp.date, ...std("whtPayable"), debit: 0, credit: r2(ewt), sourceType: "bill", source: exp.number, memo: `EWT (BIR 2307) — ${exp.supplierName}` });
+    out.push({ date: exp.date, ...std("ap"), debit: 0, credit: r2(t.total - ewt), sourceType: "bill", source: exp.number, memo: `Bill — ${exp.supplierName}` });
+  }
+  // Bill payment: DR Accounts Payable, CR Cash/bank (cash only — EWT already accrued).
+  for (const p of (exp.payments ?? []).filter(isPosted)) {
+    const cash = Number(p.amount) || 0;
+    if (cash <= 0) continue;
+    out.push({ date: p.date, ...std("ap"), debit: cash, credit: 0, sourceType: "bill-payment", source: exp.number, memo: `Payment — ${exp.supplierName}` });
+    out.push({ date: p.date, ...cashByName(p.accountName), debit: 0, credit: cash, sourceType: "bill-payment", source: exp.number, memo: `Payment — ${exp.supplierName}` });
+  }
+  return out;
+}
+
+/**
+ * A purchase return / supplier credit memo (T50): the bill's posting turned
+ * around — DR Accounts Payable (total less EWT), DR EWT payable, CR Input VAT,
+ * CR the expense accounts — on the return's date.
+ */
+function returnPostings(ret: Expense, { std, live }: Resolver): Posting[] {
+  const t = expenseTotals(ret);
+  if (t.total <= 0) return [];
+  const out: Posting[] = [];
+  const reg = isVatRegistered();
+  const who = ret.supplierName;
+  const ref = ret.appliesToNumber ? ` (${ret.appliesToNumber})` : "";
+  const ewt = ewtAmount(ret);
+  out.push({ date: ret.date, ...std("ap"), debit: r2(t.total - ewt), credit: 0, sourceType: "bill", source: ret.number, memo: `Purchase return — ${who}${ref}` });
+  if (ewt > 0) out.push({ date: ret.date, ...std("whtPayable"), debit: r2(ewt), credit: 0, sourceType: "bill", source: ret.number, memo: `EWT reversed — ${who}${ref}` });
+  if (t.inputVat > 0) out.push({ date: ret.date, ...std("inputVat"), debit: 0, credit: r2(t.inputVat), sourceType: "bill", source: ret.number, memo: `Input VAT reversed — ${who}${ref}` });
+  for (const l of ret.lines) {
+    const a = expenseLineAmounts(l, ret.amountsAre);
+    const net = vatClaimable(l, reg) ? a.net : r2(a.net + a.vat);
+    if (net > 0) out.push({ date: ret.date, ...live(l.accountId, l.accountCode, l.accountName), debit: 0, credit: r2(net), sourceType: "bill", source: ret.number, memo: `Purchase return — ${who}${ref}` });
+  }
+  return out;
+}
+
+/**
+ * What a document would post, whatever its state — the Review queue's preview.
+ * The same functions build the books, so the preview is exactly what posting adds.
+ */
+export function previewPostings(
+  doc:
+    | { kind: "invoice"; rec: Invoice }
+    | { kind: "credit"; rec: Invoice }
+    | { kind: "bill"; rec: Expense }
+    | { kind: "return"; rec: Expense }
+    | { kind: "journal"; rec: JournalEntry }
+    | { kind: "collection"; rec: Invoice; paymentId: string }
+    | { kind: "bill-payment"; rec: Expense; paymentId: string },
+): Posting[] {
+  const r = resolver();
+  if (doc.kind === "invoice") return invoicePostings(doc.rec, r);
+  if (doc.kind === "credit") return creditPostings(doc.rec, r);
+  if (doc.kind === "bill") return expensePostings(doc.rec, r);
+  if (doc.kind === "return") return returnPostings(doc.rec, r);
+  if (doc.kind === "journal") return entryPostings(doc.rec, r);
+  // One payment on its own: the document with no lines (so nothing of its own posts) and only that payment, as if posted.
+  const one = <P extends { id: string }>(ps: P[] | undefined) => (ps ?? []).filter((p) => p.id === doc.paymentId).map((p) => ({ ...p, state: "posted" as const }));
+  if (doc.kind === "collection") return invoicePostings({ ...doc.rec, kind: "invoice", lines: [], payments: one(doc.rec.payments) }, r);
+  return expensePostings({ ...doc.rec, lines: [], payments: one(doc.rec.payments) }, r);
+}
+
+/**
+ * Every posting in the books: manual journal entries, plus auto-posted sales
+ * (accrual) and collections. Invoices and payments are never written into the
+ * journal — their ledger impact is derived here so the source data stays clean.
+ * Only posted documents count (lib/record-state.ts).
+ */
+export function allPostings(): Posting[] {
+  const all = rawPostings();
+  // A saved year end (lib/carry-forward.ts): its balances stand in for everything up to it.
+  const cf = activeCarryForward();
+  if (!cf) return all;
+  const out: Posting[] = [];
+  for (const [accountId, b] of Object.entries(cf.balances)) {
+    if (Math.abs(b.net) < 0.005) continue;
+    out.push({ date: cf.through, accountId, accountCode: b.code, accountName: b.name, debit: b.net > 0 ? b.net : 0, credit: b.net < 0 ? -b.net : 0, sourceType: "opening", source: "BF", memo: "Balance brought forward" });
+  }
+  for (const p of all) if (p.date > cf.through) out.push(p);
+  return out;
+}
+
+/** Every posting from every record on this device, from the first. */
+function rawPostings(): Posting[] {
+  const r = resolver();
+  const { std, byIdOr, named } = r;
+  const out: Posting[] = [];
+  for (const e of loadPostedEntries()) out.push(...entryPostings(e, r));
+  for (const inv of loadLiveInvoices()) out.push(...invoicePostings(inv, r));
+  for (const cm of loadPostedCredits()) out.push(...creditPostings(cm, r));
+  for (const exp of loadPostedExpenses()) out.push(...expensePostings(exp, r));
+  for (const ret of loadPostedReturns()) out.push(...returnPostings(ret, r));
+  for (const tp of loadTaxPayments()) out.push(...taxPaymentPostings(tp, r));
 
   // POS Z-readings — cash sales. Tenders in; senior citizen and PWD discounts
   // and returns as contra-revenue; sales net of VAT and output VAT out. The
@@ -209,6 +351,16 @@ export function allPostings(): Posting[] {
     for (const m of depSchedule(fa)) {
       out.push({ date: m.date, ...depExp, debit: m.amount, credit: 0, sourceType: "depreciation", source: fa.number, memo: `Depreciation — ${fa.name}` });
       out.push({ date: m.date, ...accum, debit: 0, credit: m.amount, sourceType: "depreciation", source: fa.number, memo: `Depreciation — ${fa.name}` });
+    }
+  }
+
+  // Prepayments expensed month by month (lib/prepaids.ts): Dr the expense, Cr the prepayment.
+  for (const pp of loadPrepaids()) {
+    const exp = byIdOr(pp.expenseAccountId, "depExpense");
+    const pre = byIdOr(pp.prepaidAccountId, "prepaid");
+    for (const m of prepaidSchedule(pp)) {
+      out.push({ date: m.date, ...exp, debit: m.amount, credit: 0, sourceType: "amortization", source: pp.number, memo: `Prepayment expensed — ${pp.name}` });
+      out.push({ date: m.date, ...pre, debit: 0, credit: m.amount, sourceType: "amortization", source: pp.number, memo: `Prepayment expensed — ${pp.name}` });
     }
   }
 
@@ -254,16 +406,18 @@ export type JournalEntryView = {
  * posting type has exactly one home:
  *
  *   invoice       -> Sales Journal
+ *   credit        -> General Journal (a credit memo is no sale; it adjusts one)
  *   payment       -> Cash Receipts Journal
  *   pos           -> Sales Journal (the sale) and Cash Receipts Journal (the tenders)
  *   bill          -> Purchase Journal
  *   bill-payment  -> Cash Disbursements Journal
+ *   tax-payment   -> Cash Disbursements Journal (a BIR return paid)
  *
- * What is left — manual entries and monthly depreciation — is the General
+ * What is left — manual entries, credit memos and monthly depreciation — is the General
  * Journal. Adding any of the four above here would list the same transaction
  * in two books.
  */
-const GENERAL_JOURNAL_SOURCES: ReadonlySet<Posting["sourceType"]> = new Set(["journal", "depreciation"]);
+const GENERAL_JOURNAL_SOURCES: ReadonlySet<Posting["sourceType"]> = new Set(["journal", "depreciation", "amortization", "credit"]);
 
 /**
  * Postings regrouped into the entries they came from, in date order. Postings

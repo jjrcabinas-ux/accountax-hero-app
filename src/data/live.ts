@@ -10,6 +10,8 @@ import { companyName, loadProfile } from '@/books/eis';
 import { expenseTotals, loadExpenses, statusOf as expenseStatus } from '@/books/expenses';
 import { invoiceBadge, invoiceBalance, invoiceTotals, isOverdue, loadInvoicesOnly, type Invoice } from '@/books/invoices';
 import { trialBalance } from '@/books/ledger';
+import { isLocked, lockedThrough } from '@/books/period-lock';
+import { isPosted, stateBadge, stateOf } from '@/books/record-state';
 import { booksVersion, subscribeBooks } from '@/books/sync';
 import { round2, todayIso } from '@/utils/money';
 
@@ -25,11 +27,21 @@ export const business = () => {
 
 export const liveInvoices = (): Invoice[] =>
   loadInvoicesOnly()
-    .filter((i) => !i.voided)
+    .filter((i) => stateOf(i) !== 'void')
     .sort((a, b) => (a.invoiceDate < b.invoiceDate ? 1 : a.invoiceDate > b.invoiceDate ? -1 : b.number.localeCompare(a.number)));
 
+/** Only posted records count in totals, as on the web; drafts and records waiting for review are listed but not added up. */
+export const postedInvoices = (): Invoice[] => liveInvoices().filter(isPosted);
+
 export const liveExpenses = () =>
-  loadExpenses().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.number.localeCompare(a.number)));
+  loadExpenses()
+    .filter((e) => stateOf(e) !== 'void').sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.number.localeCompare(a.number)));
+
+/** Why a date can't take new records, or null when it can. Checked before saving, so nothing is lost silently. */
+export function closedPeriodMessage(date: string): string | null {
+  if (!isLocked(date)) return null;
+  return `The books are closed through ${lockedThrough()}. Use a later date, or ask the owner or accountant to reopen the period.`;
+}
 
 export const activeAccounts = (): Account[] => loadAccounts().filter((a) => !a.archived);
 export const cashAccounts = () => activeAccounts().filter(isCashAccount).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
@@ -46,7 +58,7 @@ export function cashOnHand(asOf = todayIso()) {
 }
 
 export function receivables(asOf = todayIso()) {
-  const open = liveInvoices().filter((i) => invoiceBalance(i) > 0.005);
+  const open = postedInvoices().filter((i) => invoiceBalance(i) > 0.005);
   return {
     total: round2(open.reduce((s, i) => s + invoiceBalance(i), 0)),
     count: open.length,
@@ -62,7 +74,9 @@ export function invoiceStatus(inv: Invoice, asOf = todayIso()): { label: string;
   return { label: b.label, tone: TONE[b.tone] };
 }
 
-export function expenseStatusLabel(e: Parameters<typeof expenseStatus>[0]): { label: string; tone: Tone } {
+export function expenseStatusLabel(e: Parameters<typeof expenseStatus>[0] & Parameters<typeof stateBadge>[0]): { label: string; tone: Tone } {
+  const pre = stateBadge(e);
+  if (pre) return { label: pre.label, tone: TONE[pre.tone] };
   const s = expenseStatus(e);
   return s === 'paid' ? { label: 'Paid', tone: 'positive' } : s === 'partial' ? { label: 'Partial', tone: 'warning' } : { label: 'Unpaid', tone: 'neutral' };
 }
@@ -78,7 +92,7 @@ export const AGING_BUCKETS = ['Current', '1–30', '31–60', '61–90', '90+'] 
 
 export function arAging(asOf = todayIso()) {
   const rows = new Map<string, number[]>();
-  for (const inv of liveInvoices()) {
+  for (const inv of postedInvoices()) {
     const bal = invoiceBalance(inv);
     if (bal <= 0.005) continue;
     const late = Math.round((Date.parse(`${asOf}T00:00:00`) - Date.parse(`${inv.dueDate}T00:00:00`)) / 86_400_000);

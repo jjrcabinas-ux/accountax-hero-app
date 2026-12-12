@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { expenseTotals } from '@/books/expenses';
+import { isPosted } from '@/books/record-state';
 import { canRead, canWrite } from '@/books/sync';
 import { Icon } from '@/components/icon';
 import { Screen } from '@/components/screen';
@@ -23,7 +24,7 @@ export default function ExpensesScreen() {
 
   const { list, total, vat } = useMemo(() => {
     const l = liveExpenses().filter((e) => e.date >= period.from && e.date <= period.to);
-    const sums = l.map((e) => expenseTotals(e));
+    const sums = l.filter(isPosted).map((e) => expenseTotals(e));
     return { list: l, total: sums.reduce((s, x) => s + x.total, 0), vat: sums.reduce((s, x) => s + x.vat, 0) };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [v, period.from, period.to]);

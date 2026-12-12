@@ -1,4 +1,6 @@
 // Copied from the web app (src/lib/assets.ts) by scripts/sync-books.mjs — edit it there, not here.
+import * as books from "@/books/store";
+
 import { Rec, queuePush, stampChanged } from "@/books/sync";
 
 import { Account } from "@/books/coa";
@@ -68,7 +70,7 @@ const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 export function loadAssets(): FixedAsset[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = books.getItem(KEY);
     return raw ? (JSON.parse(raw) as FixedAsset[]) : [];
   } catch {
     return [];
@@ -79,7 +81,7 @@ export function saveAssets(list: FixedAsset[]) {
   if (typeof window === "undefined") return;
   // Local first, then pushed in the background — see lib/sync.ts.
   const stamped = stampChanged("assets", list as unknown as Rec[]);
-  localStorage.setItem(KEY, JSON.stringify(stamped));
+  books.setItem(KEY, JSON.stringify(stamped));
   queuePush("assets", stamped);
 }
 

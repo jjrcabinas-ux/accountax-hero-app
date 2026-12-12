@@ -6,7 +6,8 @@
  *   node scripts/sync-books.mjs [path-to-kontabooks]
  *
  * Files are copied verbatim except for import paths: "@/lib/x" becomes
- * "@/books/x", and "@/lib/sync" points at the phone's own src/books/sync.ts.
+ * "@/books/x". "@/lib/sync" and "@/lib/store" point at the phone's own
+ * src/books/sync.ts and src/books/store.ts, which are not copied.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +16,11 @@ const web = process.argv[2] ?? path.resolve(import.meta.dirname, "../../kontaboo
 const FILES = [
   "ledger", "coa", "lineItems", "journal", "invoices", "expenses", "assets", "pos",
   "statements", "compliance", "fiscal", "eis", "customers", "suppliers",
+  "record-state", "review", "period-lock", "prepaids", "tax-payments", "carry-forward", "money",
+  "tax-tables", "attachment-types", "atc", "bir", "holidays", "reports", "sync-keys",
 ];
+/** The phone's own versions, written by hand: sync.ts (Firestore listeners) and store.ts (memory). */
+const OWN = ["sync", "store"];
 const out = path.resolve(import.meta.dirname, "../src/books");
 fs.mkdirSync(out, { recursive: true });
 
@@ -24,7 +29,7 @@ for (const f of FILES) {
   const body = src
     .replace(/^"use client";\s*\n/, "")
     .replace(/(["'])@\/lib\/([A-Za-z-]+)\1/g, (_, q, mod) => {
-      if (!FILES.includes(mod) && mod !== "sync") throw new Error(`${f}.ts imports @/lib/${mod}, which isn't copied`);
+      if (!FILES.includes(mod) && !OWN.includes(mod)) throw new Error(`${f}.ts imports @/lib/${mod}, which isn't copied`);
       return `${q}@/books/${mod}${q}`;
     });
   fs.writeFileSync(path.join(out, `${f}.ts`), `// Copied from the web app (src/lib/${f}.ts) by scripts/sync-books.mjs — edit it there, not here.\n${body}`);

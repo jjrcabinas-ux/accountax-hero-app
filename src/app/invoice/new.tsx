@@ -21,7 +21,7 @@ import { Sheet } from '@/components/screen';
 import { Txt } from '@/components/txt';
 import { AmountLine, Button, Card, Chips } from '@/components/ui';
 import { Radius, Spacing } from '@/constants/theme';
-import { liveInvoices } from '@/data/live';
+import { closedPeriodMessage, liveInvoices } from '@/data/live';
 import { useTheme } from '@/hooks/use-theme';
 import { peso, todayIso } from '@/utils/money';
 
@@ -61,6 +61,11 @@ export default function NewInvoiceScreen() {
 
   function save() {
     if (!valid || !customer) return;
+    const closed = closedPeriodMessage(today);
+    if (closed) {
+      Alert.alert('Closed period', closed);
+      return;
+    }
     const days = TERMS.find((x) => x.label === terms)?.days ?? 30;
     const inv: Invoice = {
       id: newId(),
